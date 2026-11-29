@@ -1,0 +1,30 @@
+# VibeCheck
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & user-local settings (never commit these)
+.env
+user_config.json
+
+# PyInstaller build artifacts
+dist/
+build/
+*.spec
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Test / scratch artifacts
+scratch/
+*.log
