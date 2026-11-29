@@ -50,6 +50,7 @@ class DetectionResult:
     confidence: int
     reason: str
     is_error: bool = False
+    scan_id: int = 0
 
 
 def _clamp_max_words(text: str, max_words: int = 4) -> str:
@@ -70,10 +71,13 @@ class DetectorWorker(QThread):
         super().__init__(parent)
         self._cond = threading.Condition()
         self._pending_frames: Optional[list[bytes]] = None
+        self._pending_scan_id: int = 0
+        self._scan_generation: int = 0
         self._stop_requested: bool = False
         self._mock_mode: bool = mock_mode
         self._mock_turn: int = 0
         self._api_key: str = config.GEMINI_API_KEY
+        self._session: requests.Session = requests.Session()
 
     def set_mock_mode(self, enabled: bool) -> None:
         """Toggle between Mock Mode and Live Gemini Vision API."""
@@ -90,73 +94,107 @@ class DetectorWorker(QThread):
         with self._cond:
             self._api_key = api_key.strip()
 
-    def submit_frames(self, frames: list[bytes]) -> None:
+    def invalidate(self) -> int:
+        """Invalidate any pending or in-flight scan so stale results are dropped."""
+        with self._cond:
+            self._scan_generation += 1
+            self._pending_frames = None
+            self._cond.notify_all()
+            return self._scan_generation
+
+    def current_scan_id(self) -> int:
+        """Return the active scan generation ID."""
+        with self._cond:
+            return self._scan_generation
+
+    def submit_frames(self, frames: list[bytes]) -> int:
         """Enqueue a 4-frame reel bundle, replacing any unstarted stale bundle."""
         if not frames:
-            return
+            return self.current_scan_id()
         with self._cond:
+            self._scan_generation += 1
+            self._pending_scan_id = self._scan_generation
             self._pending_frames = list(frames)
             self._cond.notify()
+            return self._pending_scan_id
 
-    def submit_frame(self, jpeg_bytes: bytes) -> None:
+    def submit_frame(self, jpeg_bytes: bytes) -> int:
         """Convenience wrapper to enqueue a single frame as a 1-item bundle."""
-        self.submit_frames([jpeg_bytes])
+        return self.submit_frames([jpeg_bytes])
 
     def stop(self) -> None:
-        """Signal the detector thread to finish and wake immediately."""
+        """Signal the detector thread to finish and abort any in-flight HTTP session."""
         with self._cond:
             self._stop_requested = True
+            self._scan_generation += 1
+            self._pending_frames = None
             self._cond.notify_all()
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def run(self) -> None:
         """Consume the latest multi-frame bundle and emit a single reel verdict."""
-        while True:
-            with self._cond:
-                while self._pending_frames is None and not self._stop_requested:
-                    self._cond.wait()
-                if self._stop_requested:
-                    return
-                frames = self._pending_frames
-                self._pending_frames = None
-                use_mock = self._mock_mode
-                api_key = self._api_key or os.environ.get("GEMINI_API_KEY", "").strip()
+        try:
+            while True:
+                with self._cond:
+                    while self._pending_frames is None and not self._stop_requested:
+                        self._cond.wait()
+                    if self._stop_requested:
+                        return
+                    frames = self._pending_frames
+                    scan_id = self._pending_scan_id
+                    self._pending_frames = None
+                    use_mock = self._mock_mode
+                    api_key = self._api_key or os.environ.get("GEMINI_API_KEY", "").strip()
 
-            self.analysis_started.emit()
+                self.analysis_started.emit()
 
-            if use_mock:
-                result = self._run_mock_analysis()
-            else:
-                result = self._run_gemini_analysis(frames, api_key)
+                if use_mock:
+                    result = self._run_mock_analysis(scan_id)
+                else:
+                    result = self._run_gemini_analysis(frames, api_key, scan_id)
 
-            with self._cond:
-                if self._stop_requested:
-                    return
-                has_newer = self._pending_frames is not None
+                with self._cond:
+                    if self._stop_requested:
+                        return
+                    is_stale = scan_id != self._scan_generation or self._pending_frames is not None
 
-            if not has_newer:
-                self.result_ready.emit(result)
+                if not is_stale:
+                    self.result_ready.emit(result)
+        finally:
+            try:
+                self._session.close()
+            except Exception:
+                pass
 
-    def _run_mock_analysis(self) -> DetectionResult:
+    def _run_mock_analysis(self, scan_id: int = 0) -> DetectionResult:
         """Brief post-watch inference beat after the 4.5s progress arc completes."""
         deadline = time.monotonic() + config.MOCK_INFERENCE_DELAY_SEC
         with self._cond:
-            while not self._stop_requested and self._pending_frames is None:
+            while not self._stop_requested and scan_id == self._scan_generation:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._cond.wait(timeout=remaining)
 
-            if self._stop_requested or self._pending_frames is not None:
-                return DetectionResult(DetectionState.IDLE, 0, "Interrupted")
+            if self._stop_requested or scan_id != self._scan_generation:
+                return DetectionResult(DetectionState.IDLE, 0, "Interrupted", scan_id=scan_id)
 
         self._mock_turn += 1
         if self._mock_turn % 2 == 1:
             conf, reason = random.choice(_MOCK_REAL_SCENARIOS)
-            return DetectionResult(DetectionState.REAL, conf, reason)
+            return DetectionResult(DetectionState.REAL, conf, reason, scan_id=scan_id)
         conf, reason = random.choice(_MOCK_AI_SCENARIOS)
-        return DetectionResult(DetectionState.AI, conf, reason)
+        return DetectionResult(DetectionState.AI, conf, reason, scan_id=scan_id)
 
-    def _run_gemini_analysis(self, frames: list[bytes], api_key: str) -> DetectionResult:
+    def _run_gemini_analysis(
+        self,
+        frames: list[bytes],
+        api_key: str,
+        scan_id: int = 0,
+    ) -> DetectionResult:
         """Send all sequential JPEG frames in one Gemini 2.5 Flash multimodal request."""
         if not api_key:
             return DetectionResult(
@@ -164,6 +202,7 @@ class DetectorWorker(QThread):
                 confidence=0,
                 reason="Set GEMINI_API_KEY first",
                 is_error=True,
+                scan_id=scan_id,
             )
 
         parts: list[dict] = [{"text": _FORENSIC_PROMPT}]
@@ -187,7 +226,7 @@ class DetectorWorker(QThread):
         }
 
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 config.GEMINI_API_URL,
                 params={"key": api_key},
                 json=payload,
@@ -203,12 +242,13 @@ class DetectorWorker(QThread):
                     confidence=0,
                     reason="No model response",
                     is_error=True,
+                    scan_id=scan_id,
                 )
 
             resp_parts = candidates[0].get("content", {}).get("parts", [])
             raw_text = "".join(part.get("text", "") for part in resp_parts).strip()
             if raw_text.startswith("```"):
-                raw_text = raw_text.strip("`").lstrip("json").strip()
+                raw_text = raw_text.strip("`").removeprefix("json").strip()
 
             parsed = json.loads(raw_text)
             is_ai = bool(parsed.get("is_ai", False))
@@ -226,13 +266,22 @@ class DetectorWorker(QThread):
                 state=DetectionState.AI if is_ai else DetectionState.REAL,
                 confidence=confidence,
                 reason=reason,
+                scan_id=scan_id,
             )
         except requests.Timeout:
-            return DetectionResult(DetectionState.IDLE, 0, "Gemini timed out", is_error=True)
+            return DetectionResult(
+                DetectionState.IDLE, 0, "Gemini timed out", is_error=True, scan_id=scan_id
+            )
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else "?"
-            return DetectionResult(DetectionState.IDLE, 0, f"API error HTTP {status}", is_error=True)
+            return DetectionResult(
+                DetectionState.IDLE, 0, f"API error HTTP {status}", is_error=True, scan_id=scan_id
+            )
         except (ValueError, KeyError, TypeError):
-            return DetectionResult(DetectionState.IDLE, 0, "Invalid forensic JSON", is_error=True)
+            return DetectionResult(
+                DetectionState.IDLE, 0, "Invalid forensic JSON", is_error=True, scan_id=scan_id
+            )
         except Exception:
-            return DetectionResult(DetectionState.IDLE, 0, "Network scan failed", is_error=True)
+            return DetectionResult(
+                DetectionState.IDLE, 0, "Network scan failed", is_error=True, scan_id=scan_id
+            )

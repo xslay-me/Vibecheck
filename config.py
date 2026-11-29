@@ -1,17 +1,20 @@
 """Configuration constants, Milo mascot asset mappings, and user settings for VibeCheck.
 
 Settings load in priority order:
-  1. Environment variables (or .env file in the project root)
-  2. user_config.json (auto-created when configured via the in-app UI)
-  3. Hardcoded defaults (MOCK_MODE=True, GEMINI_API_KEY="")
+  1. Non-empty OS environment variables (`os.environ`)
+  2. `user_config.json` (auto-created when configured via the in-app UI)
+  3. Non-empty `.env` file values
+  4. Hardcoded defaults (`GEMINI_API_KEY=""`, `MOCK_MODE=True`)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from enum import Enum
 from pathlib import Path
+from typing import Mapping, Optional
 
 
 class DetectionState(str, Enum):
@@ -24,12 +27,19 @@ class DetectionState(str, Enum):
 
 
 # ---------------------------------------------------------------------------
-# Paths
+# Paths (PyInstaller --onefile safe)
 # ---------------------------------------------------------------------------
-BASE_DIR: Path = Path(__file__).resolve().parent
-MASCOT_DIR: Path = BASE_DIR / "Milo App Mascot"
-USER_CONFIG_PATH: Path = BASE_DIR / "user_config.json"
-ENV_FILE_PATH: Path = BASE_DIR / ".env"
+BUNDLE_DIR: Path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+APP_DIR: Path = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+BASE_DIR: Path = APP_DIR
+
+MASCOT_DIR: Path = BUNDLE_DIR / "Milo App Mascot"
+USER_CONFIG_PATH: Path = APP_DIR / "user_config.json"
+ENV_FILE_PATH: Path = APP_DIR / ".env"
 
 MASCOT_IMAGES: dict[DetectionState, Path] = {
     DetectionState.IDLE: MASCOT_DIR / "milo normal body.png",
@@ -37,6 +47,15 @@ MASCOT_IMAGES: dict[DetectionState, Path] = {
     DetectionState.REAL: MASCOT_DIR / "Milo real video reaction.png",
     DetectionState.AI: MASCOT_DIR / "Milo reacting to AI.png",
 }
+
+_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "your_google_ai_studio_api_key_here",
+        "your_api_key_here",
+        "changeme",
+        "replace_me",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -50,14 +69,12 @@ def _load_env_file(path: Path) -> dict[str, str]:
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" not in line:
+            if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
             key = key.strip()
-            value = value.strip().strip("\"'")
-            if key:
+            value = value.strip().strip("\"'").strip()
+            if key and value:
                 env[key] = value
     except Exception:
         pass
@@ -69,7 +86,8 @@ def _load_user_config(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
     except Exception:
         return {}
 
@@ -91,34 +109,75 @@ def load_user_config(path: Path = USER_CONFIG_PATH) -> dict:
     return _load_user_config(path)
 
 
+def _is_meaningful(value: str) -> bool:
+    """Return True if value is non-empty and not a known template placeholder."""
+    cleaned = value.strip()
+    return bool(cleaned) and cleaned.lower() not in _PLACEHOLDER_VALUES
+
+
 # ---------------------------------------------------------------------------
-# Resolve settings: env vars > .env file > user_config.json > defaults
+# Resolve settings: os.environ > user_config.json > .env > defaults
 # ---------------------------------------------------------------------------
 _dotenv = _load_env_file(ENV_FILE_PATH)
 _user_cfg = _load_user_config(USER_CONFIG_PATH)
 
 
-def _resolve_str(key: str, default: str = "") -> str:
-    """Resolve a string setting from env > .env > user_config.json > default."""
-    val = os.environ.get(key, "").strip()
-    if val:
+def _resolve_str(
+    key: str,
+    default: str = "",
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    user_cfg: Optional[Mapping[str, object]] = None,
+    dotenv: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve a string setting: os.environ > user_config.json > .env > default."""
+    env_map = os.environ if env is None else env
+    ucfg_map = _user_cfg if user_cfg is None else user_cfg
+    dotenv_map = _dotenv if dotenv is None else dotenv
+
+    val = str(env_map.get(key, "")).strip()
+    if _is_meaningful(val):
         return val
-    val = _dotenv.get(key, "").strip()
-    if val:
+
+    if key in ucfg_map:
+        val = str(ucfg_map.get(key, "")).strip()
+        if _is_meaningful(val):
+            return val
+
+    val = str(dotenv_map.get(key, "")).strip()
+    if _is_meaningful(val):
         return val
-    val = str(_user_cfg.get(key, "")).strip()
-    if val:
-        return val
+
     return default
 
 
-def _resolve_bool(key: str, default: bool = True) -> bool:
-    """Resolve a boolean setting from env > .env > user_config.json > default."""
-    for source in (os.environ.get(key, "").strip(), _dotenv.get(key, "").strip()):
-        if source:
-            return source.lower() not in ("0", "false", "no", "off")
-    if key in _user_cfg:
-        return bool(_user_cfg[key])
+def _resolve_bool(
+    key: str,
+    default: bool = True,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    user_cfg: Optional[Mapping[str, object]] = None,
+    dotenv: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Resolve a boolean setting: os.environ > user_config.json > .env > default."""
+    env_map = os.environ if env is None else env
+    ucfg_map = _user_cfg if user_cfg is None else user_cfg
+    dotenv_map = _dotenv if dotenv is None else dotenv
+
+    env_val = str(env_map.get(key, "")).strip()
+    if env_val:
+        return env_val.lower() not in ("0", "false", "no", "off")
+
+    if key in ucfg_map:
+        raw = ucfg_map[key]
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("0", "false", "no", "off")
+        return bool(raw)
+
+    dotenv_val = str(dotenv_map.get(key, "")).strip()
+    if dotenv_val:
+        return dotenv_val.lower() not in ("0", "false", "no", "off")
+
     return default
 
 
@@ -134,14 +193,26 @@ GEMINI_API_URL: str = (
 GEMINI_TIMEOUT_SEC: float = 20.0
 
 # ---------------------------------------------------------------------------
-# Context-aware active window filter (case-insensitive substring matches)
+# Context-aware active window filter (browser process + short-form keywords)
 # ---------------------------------------------------------------------------
+BROWSER_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "opera.exe",
+        "opera_gx.exe",
+        "brave.exe",
+        "firefox.exe",
+        "vivaldi.exe",
+        "arc.exe",
+    }
+)
+
 ACTIVE_WINDOW_KEYWORDS: tuple[str, ...] = (
     "shorts",
     "reels",
     "instagram",
     "tiktok",
-    "youtube",
 )
 
 # ---------------------------------------------------------------------------
@@ -152,6 +223,7 @@ WATCH_DURATION_SECONDS: float = 4.5
 WATCH_FRAME_TIMESTAMPS: tuple[float, ...] = (0.8, 2.0, 3.2, 4.4)
 WATCH_FRAME_COUNT: int = len(WATCH_FRAME_TIMESTAMPS)
 WATCH_PROGRESS_INTERVAL_SEC: float = 0.06
+WATCH_MID_SWIPE_CHECK_SEC: float = 0.35
 MOCK_INFERENCE_DELAY_SEC: float = 0.35
 
 # Sensitivity presets map to mean grayscale pixel delta thresholds (0-255 scale)
@@ -163,7 +235,7 @@ SWIPE_SENSITIVITY_PRESETS: dict[str, float] = {
 DEFAULT_SENSITIVITY: str = "medium"
 DHASH_DIFF_THRESHOLD: int = 8
 
-# Center vertical video sampling region (ratios of primary monitor dimensions)
+# Center vertical video sampling region (ratios of active monitor/window dimensions)
 CAPTURE_REGION_WIDTH_RATIO: float = 0.32
 CAPTURE_REGION_HEIGHT_RATIO: float = 0.78
 DOWNSAMPLE_WIDTH: int = 96

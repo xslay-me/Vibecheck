@@ -44,7 +44,7 @@ from PyQt6.QtWidgets import (
 import config
 from config import DetectionState
 from detector import DetectionResult
-from glass_effects import configure_translucent_pill, create_soft_shadow
+from glass_effects import configure_translucent_pill
 
 
 def _resolve_ui_font(pixel_size: float, weight: QFont.Weight) -> QFont:
@@ -189,6 +189,10 @@ class VibeCheckWidget(QWidget):
         self._primary_text: str = config.STATE_DEFAULT_TITLES[DetectionState.IDLE]
         self._caption_text: str = config.STATE_DEFAULT_CAPTIONS[DetectionState.IDLE]
         self._last_result: Optional[DetectionResult] = None
+        self._manual_rescan_pending: bool = False
+        self._active_scan_id: int = 0
+        self._min_valid_scan_id: int = 0
+        self._last_applied_scan_id: int = 0
 
         self._drag_active: bool = False
         self._drag_offset: QPoint = QPoint()
@@ -258,9 +262,6 @@ class VibeCheckWidget(QWidget):
         self._hover_bar.pause_clicked.connect(self._toggle_pause)
         self._hover_bar.rescan_clicked.connect(self._on_rescan_clicked)
         self._hover_bar.close_clicked.connect(self.quit_requested.emit)
-
-        # Keep subtle ambient shadow helper ready for popups/elements
-        self._shadow_helper = create_soft_shadow(self._hover_bar)
 
         self.move_to_bottom_right()
 
@@ -338,6 +339,9 @@ class VibeCheckWidget(QWidget):
         self._color_anim.stop()
         self._color_anim.start()
 
+        # Stop any active progress tween before changing state
+        self._progress_anim.stop()
+
         if state == DetectionState.SCANNING:
             if self._pulse_anim.state() != QVariantAnimation.State.Running:
                 self._pulse_anim.start()
@@ -363,6 +367,8 @@ class VibeCheckWidget(QWidget):
                     caption_text="Ready for next swipe",
                 )
         else:
+            self._manual_rescan_pending = False
+            self._min_valid_scan_id = max(self._min_valid_scan_id, self._active_scan_id + 1)
             self._last_result = None
             self.set_detection_state(
                 DetectionState.IDLE,
@@ -372,6 +378,8 @@ class VibeCheckWidget(QWidget):
 
     def start_watch_sequence(self) -> None:
         """Enter the 4.5-second multi-frame watch state with progress arc at 0%."""
+        self._active_scan_id += 1
+        self._progress_anim.stop()
         self._watch_progress = 0.0
         self.set_detection_state(
             DetectionState.SCANNING,
@@ -395,6 +403,7 @@ class VibeCheckWidget(QWidget):
 
     def set_analyzing(self) -> None:
         """Display the brief post-watch multi-frame forensic analysis status."""
+        self._progress_anim.stop()
         self._watch_progress = 1.0
         self.set_detection_state(
             DetectionState.SCANNING,
@@ -402,8 +411,30 @@ class VibeCheckWidget(QWidget):
             caption_text="Checking 4 temporal frames",
         )
 
+    def mark_scan_submitted(self, scan_id: int) -> None:
+        """Record the latest scan_id dispatched to DetectorWorker."""
+        self._active_scan_id = max(self._active_scan_id, scan_id)
+
+    def invalidate_pending_scans(self) -> None:
+        """Reject any earlier in-flight scan verdicts until a newer scan runs."""
+        self._min_valid_scan_id = max(self._min_valid_scan_id, self._active_scan_id + 1)
+
     def apply_result(self, result: DetectionResult) -> None:
-        """Apply a DetectionResult emitted by DetectorWorker."""
+        """Apply a DetectionResult emitted by DetectorWorker, ignoring stale/paused verdicts."""
+        if self._paused:
+            return
+        if not self._context_active and not self._manual_rescan_pending:
+            return
+        if result.scan_id and (
+            result.scan_id < self._min_valid_scan_id
+            or result.scan_id < self._last_applied_scan_id
+        ):
+            return
+
+        self._manual_rescan_pending = False
+        if result.scan_id:
+            self._last_applied_scan_id = result.scan_id
+
         if result.is_error:
             self.set_detection_state(
                 DetectionState.IDLE,
@@ -465,10 +496,15 @@ class VibeCheckWidget(QWidget):
         if self._hover_opacity.opacity() <= 0.01:
             self._hover_bar.hide()
 
-    def _toggle_pause(self) -> None:
-        self._paused = not self._paused
-        self._hover_bar.set_paused_visual(self._paused)
-        if self._paused:
+    def set_paused(self, paused: bool) -> None:
+        """Set pause state consistently across UI controls, scan state, and signals."""
+        if self._paused == paused:
+            return
+        self._paused = paused
+        self._hover_bar.set_paused_visual(paused)
+        if paused:
+            self._manual_rescan_pending = False
+            self._min_valid_scan_id = max(self._min_valid_scan_id, self._active_scan_id + 1)
             self.set_detection_state(
                 DetectionState.IDLE,
                 primary_text="Paused",
@@ -476,9 +512,15 @@ class VibeCheckWidget(QWidget):
             )
         else:
             self.restore_after_skipped_scan()
-        self.pause_toggled.emit(self._paused)
+        self.pause_toggled.emit(paused)
+
+    def _toggle_pause(self) -> None:
+        self.set_paused(not self._paused)
 
     def _on_rescan_clicked(self) -> None:
+        if self._paused:
+            self.set_paused(False)
+        self._manual_rescan_pending = True
         self.start_watch_sequence()
         self.rescan_requested.emit()
 
@@ -628,12 +670,21 @@ class VibeCheckWidget(QWidget):
 
     def _prompt_api_key(self) -> bool:
         """Show a password-masked dialog, persist to user_config.json, and auto-enable Live Mode."""
-        key, ok = QInputDialog.getText(
-            self,
-            "Gemini API Key",
-            "Enter your Google AI Studio API key:\n(Get one free at aistudio.google.com)",
-            QLineEdit.EchoMode.Password,
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Gemini API Key")
+        dialog.setLabelText(
+            "Enter your Google AI Studio API key:\n(Get one free at aistudio.google.com)"
         )
+        dialog.setTextEchoMode(QLineEdit.EchoMode.Password)
+        dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            dialog.adjustSize()
+            center = screen.availableGeometry().center()
+            dialog.move(center.x() - dialog.width() // 2, center.y() - dialog.height() // 2)
+
+        ok = dialog.exec() == QInputDialog.DialogCode.Accepted
+        key = dialog.textValue()
         if ok and key.strip():
             cleaned = key.strip()
             config.GEMINI_API_KEY = cleaned
@@ -649,6 +700,11 @@ class VibeCheckWidget(QWidget):
             self._mock_mode = False
             self.mode_changed.emit(False)
             self.api_key_updated.emit(cleaned)
+            self.set_detection_state(
+                DetectionState.IDLE,
+                primary_text="Watching Reel..." if self._context_active else "Standby",
+                caption_text="Live Gemini Vision active",
+            )
             return True
         return False
 

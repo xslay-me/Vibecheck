@@ -1,12 +1,15 @@
-"""Context-aware background screen watcher with multi-frame temporal watch window."""
+"""Context-aware background screen watcher with dynamic multi-monitor capture."""
 
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import io
+import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import mss
@@ -16,35 +19,171 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 import config
 
+_MONITOR_DEFAULTTONEAREST = 2
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
-def get_foreground_window_title() -> str:
-    """Return the active Windows foreground window title, or empty string on error/non-Win32."""
-    if sys.platform != "win32":
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.wintypes.DWORD),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.wintypes.DWORD),
+    ]
+
+
+@dataclass(frozen=True)
+class ForegroundWindowContext:
+    """Snapshot of the active Windows foreground window and its screen geometry."""
+
+    title: str
+    process_name: str
+    window_rect: Optional[dict[str, int]] = None
+    monitor_rect: Optional[dict[str, int]] = None
+
+
+def _rect_to_dict(rect: _RECT) -> dict[str, int]:
+    return {
+        "left": int(rect.left),
+        "top": int(rect.top),
+        "width": max(0, int(rect.right - rect.left)),
+        "height": max(0, int(rect.bottom - rect.top)),
+    }
+
+
+def _get_process_name_for_hwnd(user32, kernel32, hwnd: int) -> str:
+    """Resolve the executable basename (e.g. 'chrome.exe') for a Win32 HWND."""
+    pid = ctypes.wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+
+    hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not hproc:
         return ""
     try:
+        buf_len = ctypes.wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(buf_len)):
+            return os.path.basename(buf.value).lower()
+    finally:
+        kernel32.CloseHandle(hproc)
+    return ""
+
+
+def get_foreground_window_context() -> ForegroundWindowContext:
+    """Inspect the active foreground window title, browser process, and monitor/window rect."""
+    if sys.platform != "win32":
+        return ForegroundWindowContext(title="", process_name="")
+
+    try:
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [ctypes.wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [ctypes.wintypes.HWND, ctypes.POINTER(_RECT)]
+        user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+        user32.MonitorFromWindow.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
+        user32.MonitorFromWindow.restype = ctypes.wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [ctypes.wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = ctypes.wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.POINTER(ctypes.wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+
+        kernel32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+        kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.wintypes.HANDLE,
+            ctypes.wintypes.DWORD,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return ""
+            return ForegroundWindowContext(title="", process_name="")
+
         length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return ""
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        return buf.value or ""
+        title = ""
+        if length > 0:
+            tbuf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, tbuf, length + 1)
+            title = tbuf.value or ""
+
+        proc_name = _get_process_name_for_hwnd(user32, kernel32, hwnd)
+
+        win_rect: Optional[dict[str, int]] = None
+        rc = _RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            win_rect = _rect_to_dict(rc)
+
+        mon_rect: Optional[dict[str, int]] = None
+        hmon = user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                mon_rect = _rect_to_dict(mi.rcMonitor)
+
+        return ForegroundWindowContext(
+            title=title,
+            process_name=proc_name,
+            window_rect=win_rect,
+            monitor_rect=mon_rect,
+        )
     except Exception:
-        return ""
+        return ForegroundWindowContext(title="", process_name="")
+
+
+def get_foreground_window_title() -> str:
+    """Return the active Windows foreground window title, or empty string on error."""
+    return get_foreground_window_context().title
 
 
 def is_shortform_window(
     title: str,
+    process_name: Optional[str] = None,
     keywords: tuple[str, ...] = config.ACTIVE_WINDOW_KEYWORDS,
+    allowed_browsers: frozenset[str] = config.BROWSER_PROCESS_NAMES,
 ) -> bool:
-    """Return True if the foreground window title indicates short-form video playback."""
+    """Return True if foreground window is a known browser playing short-form video."""
     if not title:
         return False
+    if process_name is not None:
+        if not process_name or process_name.lower() not in allowed_browsers:
+            return False
     lowered = title.lower()
     return any(kw.lower() in lowered for kw in keywords)
+
+
+def _intersect_rects(a: dict[str, int], b: dict[str, int]) -> Optional[dict[str, int]]:
+    """Return intersection of two {left, top, width, height} dicts, or None if disjoint."""
+    left = max(a["left"], b["left"])
+    top = max(a["top"], b["top"])
+    right = min(a["left"] + a["width"], b["left"] + b["width"])
+    bottom = min(a["top"] + a["height"], b["top"] + b["height"])
+    if right <= left or bottom <= top:
+        return None
+    return {"left": left, "top": top, "width": right - left, "height": bottom - top}
 
 
 def _compute_dhash(gray: np.ndarray) -> int:
@@ -67,13 +206,10 @@ def _hamming_distance(a: int, b: int) -> int:
 class ScreenWatcher(QThread):
     """Context-aware background screen watcher with a 4.5s multi-frame watch window.
 
-    - Checks the Windows foreground window title before every tick and stays in
-      low-CPU standby when the user is outside Shorts/Reels/Instagram/TikTok/YouTube.
-    - On a new reel swipe, locks onto the reel, captures 4 evenly spaced frames over
-      `WATCH_DURATION_SECONDS` while emitting smooth progress (0.0 -> 1.0), and sends
-      the 4-frame bundle once to DetectorWorker.
-    - Stays strictly locked on that reel until a genuine new swipe occurs (ignoring
-      replays/loops of the same reel) or the user clicks Force Re-scan.
+    - Checks the Windows foreground window title and browser process before every tick.
+    - Dynamically resolves the capture region from the active browser's monitor/window.
+    - On a new reel swipe, collects 4 evenly spaced frames over `WATCH_DURATION_SECONDS`,
+      automatically restarting the watch window if a mid-watch swipe jump occurs.
     """
 
     context_active = pyqtSignal()
@@ -89,6 +225,7 @@ class ScreenWatcher(QThread):
         sensitivity: str = config.DEFAULT_SENSITIVITY,
         watch_duration: float = config.WATCH_DURATION_SECONDS,
         window_title_provider: Optional[Callable[[], str]] = None,
+        window_context_provider: Optional[Callable[[], ForegroundWindowContext]] = None,
         mss_factory: Optional[Callable] = None,
         parent=None,
     ) -> None:
@@ -101,7 +238,8 @@ class ScreenWatcher(QThread):
             sensitivity if sensitivity in config.SWIPE_SENSITIVITY_PRESETS else config.DEFAULT_SENSITIVITY
         )
         self._watch_duration: float = max(0.2, float(watch_duration))
-        self._title_provider = window_title_provider or get_foreground_window_title
+        self._title_provider = window_title_provider
+        self._context_provider = window_context_provider
         self._mss_factory = mss_factory or getattr(mss, "MSS", mss.mss)
 
     def set_paused(self, paused: bool) -> None:
@@ -135,15 +273,40 @@ class ScreenWatcher(QThread):
         self._force_event.set()
 
     @staticmethod
-    def _build_capture_region(monitor: dict[str, int]) -> dict[str, int]:
-        """Compute the center vertical video bounding box for the primary monitor."""
-        mon_w = monitor["width"]
-        mon_h = monitor["height"]
-        cap_w = max(240, int(mon_w * config.CAPTURE_REGION_WIDTH_RATIO))
-        cap_h = max(320, int(mon_h * config.CAPTURE_REGION_HEIGHT_RATIO))
-        left = monitor["left"] + (mon_w - cap_w) // 2
-        top = monitor["top"] + (mon_h - cap_h) // 2
+    def _build_capture_region(bounds: dict[str, int]) -> dict[str, int]:
+        """Compute the center vertical video bounding box inside target monitor/window bounds."""
+        area_w = bounds["width"]
+        area_h = bounds["height"]
+        cap_w = min(area_w, max(240, int(area_w * config.CAPTURE_REGION_WIDTH_RATIO)))
+        cap_h = min(area_h, max(320, int(area_h * config.CAPTURE_REGION_HEIGHT_RATIO)))
+        left = bounds["left"] + max(0, (area_w - cap_w) // 2)
+        top = bounds["top"] + max(0, (area_h - cap_h) // 2)
         return {"left": left, "top": top, "width": cap_w, "height": cap_h}
+
+    @staticmethod
+    def _resolve_active_region(sct, ctx: ForegroundWindowContext) -> dict[str, int]:
+        """Pick the best mss capture region using the foreground window/monitor dynamically."""
+        monitors = sct.monitors
+        fallback = monitors[1] if len(monitors) > 1 else monitors[0]
+        target = fallback
+
+        if ctx.monitor_rect and ctx.monitor_rect.get("width", 0) > 0:
+            # Match against mss monitor list to respect current virtual-screen coordinates
+            best_overlap = 0
+            for mon in monitors[1:] or monitors:
+                inter = _intersect_rects(mon, ctx.monitor_rect)
+                if inter:
+                    area = inter["width"] * inter["height"]
+                    if area > best_overlap:
+                        best_overlap = area
+                        target = mon
+
+        if ctx.window_rect and ctx.window_rect.get("width", 0) >= 240 and ctx.window_rect.get("height", 0) >= 320:
+            inter = _intersect_rects(target, ctx.window_rect)
+            if inter and inter["width"] >= 240 and inter["height"] >= 320:
+                target = inter
+
+        return ScreenWatcher._build_capture_region(target)
 
     @staticmethod
     def _grab_downsampled_gray(sct, region: dict[str, int]) -> tuple[np.ndarray, object]:
@@ -168,29 +331,47 @@ class ScreenWatcher(QThread):
         img.save(buf, format="JPEG", quality=config.JPEG_QUALITY, optimize=True)
         return buf.getvalue()
 
-    def _is_context_valid(self, last_was_active: bool) -> bool:
-        """Check foreground window title, ignoring VibeCheck's own floating pill title."""
-        title = self._title_provider()
-        if title.strip().lower() == "vibecheck":
-            return last_was_active
-        return is_shortform_window(title)
+    def _get_window_context(self) -> ForegroundWindowContext:
+        """Obtain current foreground window context via injected test hook or Win32."""
+        if self._context_provider is not None:
+            return self._context_provider()
+        if self._title_provider is not None:
+            return ForegroundWindowContext(title=self._title_provider(), process_name="chrome.exe")
+        return get_foreground_window_context()
+
+    def _is_context_valid(
+        self,
+        last_was_active: bool,
+        ctx: Optional[ForegroundWindowContext] = None,
+    ) -> tuple[bool, ForegroundWindowContext]:
+        """Validate foreground browser + short-form keyword, ignoring VibeCheck itself."""
+        ctx = ctx or self._get_window_context()
+        if ctx.title.strip().lower() == "vibecheck":
+            return last_was_active, ctx
+        return is_shortform_window(ctx.title, process_name=ctx.process_name), ctx
 
     def _run_watch_window(
         self,
         sct,
-        region: dict[str, int],
+        region_resolver: Callable[[ForegroundWindowContext], dict[str, int]],
         bypass_context_check: bool = False,
+        initial_ctx: Optional[ForegroundWindowContext] = None,
     ) -> tuple[list[bytes], list[int], Optional[np.ndarray], bool]:
         """Collect 4 evenly spaced frames over WATCH_DURATION_SECONDS with progress updates.
 
-        Returns (frames_jpeg, frame_hashes, last_gray, completed).
+        Automatically restarts from 0% if a sharp mid-watch swipe jump (`diff >= threshold`)
+        occurs after the initial reel settles, preventing mixed frames from two reels.
         """
         scale = self._watch_duration / config.WATCH_DURATION_SECONDS
         capture_offsets = [t * scale for t in config.WATCH_FRAME_TIMESTAMPS]
+        mid_check_interval = min(config.WATCH_MID_SWIPE_CHECK_SEC * scale, self._watch_duration / 4.0)
 
         frames: list[bytes] = []
         hashes: list[int] = []
         last_gray: Optional[np.ndarray] = None
+        baseline_watch_gray: Optional[np.ndarray] = None
+        last_mid_check_at: float = 0.0
+        active_ctx = initial_ctx or self._get_window_context()
 
         self.watch_started.emit()
         self.watch_progress.emit(0.0)
@@ -201,20 +382,75 @@ class ScreenWatcher(QThread):
 
         while not self._stop_event.is_set():
             if not bypass_context_check:
-                if self.is_paused() or not self._is_context_valid(True):
+                if self.is_paused():
                     return [], [], last_gray, False
+                ctx = self._get_window_context()
+                valid, ctx = self._is_context_valid(True, ctx)
+                if not valid:
+                    return [], [], last_gray, False
+                if ctx.title.strip().lower() != "vibecheck":
+                    active_ctx = ctx
 
             if self._force_event.is_set():
-                # Restart requested mid-watch
                 return [], [], last_gray, False
 
             elapsed = time.monotonic() - start
             progress = min(1.0, elapsed / self._watch_duration)
             self.watch_progress.emit(progress)
 
+            region = region_resolver(active_ctx)
+            threshold = config.SWIPE_SENSITIVITY_PRESETS[self.get_sensitivity()]
+
+            # Mid-watch double-swipe detection once frame 0 has settled
+            if (
+                next_idx >= 1
+                and baseline_watch_gray is not None
+                and (elapsed - last_mid_check_at) >= mid_check_interval
+                and not (next_idx < len(capture_offsets) and elapsed >= capture_offsets[next_idx])
+            ):
+                gray_check, _ = self._grab_downsampled_gray(sct, region)
+                last_mid_check_at = elapsed
+                if gray_check.shape == baseline_watch_gray.shape:
+                    mid_diff = float(np.mean(np.abs(gray_check - baseline_watch_gray)))
+                    if mid_diff >= threshold:
+                        # Sharp swipe mid-watch: restart watch sequence cleanly on the new reel
+                        frames.clear()
+                        hashes.clear()
+                        next_idx = 0
+                        baseline_watch_gray = None
+                        last_gray = gray_check
+                        last_mid_check_at = 0.0
+                        start = time.monotonic()
+                        self.watch_started.emit()
+                        self.watch_progress.emit(0.0)
+                        self._stop_event.wait(progress_step)
+                        continue
+                baseline_watch_gray = gray_check
+
             if next_idx < len(capture_offsets) and elapsed >= capture_offsets[next_idx]:
                 gray, shot = self._grab_downsampled_gray(sct, region)
+                if (
+                    next_idx >= 1
+                    and baseline_watch_gray is not None
+                    and gray.shape == baseline_watch_gray.shape
+                    and float(np.mean(np.abs(gray - baseline_watch_gray))) >= threshold
+                ):
+                    # Sharp swipe right on a capture boundary: restart cleanly on new reel
+                    frames.clear()
+                    hashes.clear()
+                    next_idx = 0
+                    baseline_watch_gray = None
+                    last_gray = gray
+                    last_mid_check_at = 0.0
+                    start = time.monotonic()
+                    self.watch_started.emit()
+                    self.watch_progress.emit(0.0)
+                    self._stop_event.wait(progress_step)
+                    continue
+
                 last_gray = gray
+                baseline_watch_gray = gray
+                last_mid_check_at = elapsed
                 hashes.append(_compute_dhash(gray.astype(np.uint8)))
                 frames.append(self._encode_jpeg(shot))
                 next_idx += 1
@@ -242,18 +478,19 @@ class ScreenWatcher(QThread):
         )
 
     def run(self) -> None:
-        """Poll foreground window and screen center region to watch one reel per swipe."""
+        """Poll foreground window and dynamic screen region to watch one reel per swipe."""
         prev_gray: Optional[np.ndarray] = None
+        last_region: Optional[dict[str, int]] = None
         reel_locked: bool = False
         locked_hashes: list[int] = []
         was_active_context: Optional[bool] = None
+        last_valid_ctx: Optional[ForegroundWindowContext] = None
         error_reported: bool = False
 
         try:
             with self._mss_factory() as sct:
-                monitors = sct.monitors
-                primary = monitors[1] if len(monitors) > 1 else monitors[0]
-                region = self._build_capture_region(primary)
+                def resolve_region(ctx: ForegroundWindowContext) -> dict[str, int]:
+                    return self._resolve_active_region(sct, ctx)
 
                 while not self._stop_event.is_set():
                     # Manual Force Re-scan runs regardless of lock or context
@@ -263,9 +500,13 @@ class ScreenWatcher(QThread):
                             break
                         reel_locked = False
                         locked_hashes = []
+                        ctx = last_valid_ctx or self._get_window_context()
                         try:
                             frames, hashes, last_gray, completed = self._run_watch_window(
-                                sct, region, bypass_context_check=True
+                                sct,
+                                resolve_region,
+                                bypass_context_check=True,
+                                initial_ctx=ctx,
                             )
                             error_reported = False
                             if completed and frames:
@@ -286,12 +527,13 @@ class ScreenWatcher(QThread):
                         self._stop_event.wait(config.SAMPLE_INTERVAL_SEC)
                         continue
 
-                    # Step 1: Context-aware foreground window filter
-                    active_now = self._is_context_valid(bool(was_active_context))
+                    # Step 1: Context-aware foreground browser + short-form filter
+                    active_now, ctx = self._is_context_valid(bool(was_active_context))
                     if not active_now:
                         if was_active_context is not False:
                             was_active_context = False
                             prev_gray = None
+                            last_region = None
                             reel_locked = False
                             locked_hashes = []
                             error_reported = False
@@ -299,12 +541,21 @@ class ScreenWatcher(QThread):
                         self._stop_event.wait(config.SAMPLE_INTERVAL_SEC)
                         continue
 
+                    if ctx.title.strip().lower() != "vibecheck":
+                        last_valid_ctx = ctx
+
                     if was_active_context is not True:
                         was_active_context = True
                         prev_gray = None
                         self.context_active.emit()
 
-                    # Step 2: Sample downsampled center vertical video region
+                    # Step 2: Dynamically resolve active monitor/window region & sample
+                    region = resolve_region(last_valid_ctx or ctx)
+                    if last_region != region:
+                        # Window moved/resized or DPI/monitor changed; reset diff baseline cleanly
+                        last_region = region
+                        prev_gray = None
+
                     try:
                         gray, _shot = self._grab_downsampled_gray(sct, region)
                         if error_reported:
@@ -328,18 +579,19 @@ class ScreenWatcher(QThread):
                     if diff >= threshold:
                         curr_hash = _compute_dhash(gray.astype(np.uint8))
 
-                        # If current reel is locked, ignore replay/loop back to a known frame
                         if reel_locked and self._matches_locked_reel(curr_hash, locked_hashes):
                             prev_gray = gray
                             self._stop_event.wait(config.SAMPLE_INTERVAL_SEC)
                             continue
 
-                        # Genuine new reel swipe detected: unlock and watch 4 frames over 4.5s
                         reel_locked = False
                         locked_hashes = []
                         try:
                             frames, hashes, last_gray, completed = self._run_watch_window(
-                                sct, region, bypass_context_check=False
+                                sct,
+                                resolve_region,
+                                bypass_context_check=False,
+                                initial_ctx=last_valid_ctx or ctx,
                             )
                             if completed and frames:
                                 reel_locked = True
@@ -347,7 +599,6 @@ class ScreenWatcher(QThread):
                                 prev_gray = last_gray
                                 self.frames_ready.emit(frames)
                             else:
-                                # Aborted by pause, window switch, or force rescan
                                 prev_gray = last_gray
                         except Exception:
                             if not error_reported:

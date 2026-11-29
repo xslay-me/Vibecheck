@@ -32,7 +32,7 @@ Milo is your tiny cyber-detective mascot. He watches each reel with you and give
 ## Key Features
 
 - **🪟 Frosted-White Glassmorphic Pill UI** — A sleek `256×64px` capsule with pearl-glass gradients, cool-silver rim, high-contrast dark-ink typography, and a smooth status dot indicator. Floats above all windows without cluttering the taskbar.
-- **🎯 Context-Aware Window Detection** — Only activates screen watching when the foreground browser window matches short-form video keywords (`shorts`, `reels`, `instagram`, `tiktok`, `youtube`). Switching to your IDE or desktop drops Milo to `Standby` with zero CPU/API usage.
+- **🎯 Context-Aware Window Detection** — Only activates screen watching when the foreground browser process (`chrome.exe`, `msedge.exe`, `opera.exe`, `brave.exe`, `firefox.exe`, etc.) matches short-form video keywords (`shorts`, `reels`, `instagram`, `tiktok`). Switching to your IDE or desktop drops Milo to `Standby` with zero CPU/API usage.
 - **🔄 4.5-Second Multi-Frame Temporal Watch** — On each new reel swipe, captures **4 evenly spaced frames** (`0.8s`, `2.0s`, `3.2s`, `4.4s`) with a sky-blue animated progress arc around Milo's avatar, then analyzes all 4 together for temporal motion artifacts.
 - **🔒 Single-Scan-Per-Reel Lock** — After delivering a verdict, Milo stays locked on that reel (ignoring loops/replays) until a genuine new swipe occurs or you click Force Re-scan.
 - **⚡ Non-Blocking QThread Inference** — Screen capture and AI analysis run on dedicated background threads; the floating pill stays silky-smooth at 60 FPS.
@@ -113,7 +113,7 @@ VibeCheck starts in **Mock Mode** by default so you can test the UI immediately.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `ACTIVE_WINDOW_KEYWORDS` | `("shorts", "reels", "instagram", "tiktok", "youtube")` | Foreground window title keywords that activate watching |
+| `ACTIVE_WINDOW_KEYWORDS` | `("shorts", "reels", "instagram", "tiktok")` | Browser window title keywords that activate watching |
 | `WATCH_DURATION_SECONDS` | `4.5` | Duration of the multi-frame watch window per reel |
 | `GEMINI_MODEL` | `"gemini-2.5-flash"` | Gemini model used for live forensic analysis |
 | `SWIPE_SENSITIVITY_PRESETS` | `high: 11.5, medium: 17.5, low: 25.0` | Pixel-delta thresholds for swipe detection |
@@ -125,7 +125,7 @@ VibeCheck starts in **Mock Mode** by default so you can test the UI immediately.
 ```
 VibeCheck/
 ├── main.py                 # App entry point & clean lifecycle wiring
-├── config.py               # Settings loader (.env → user_config.json → defaults)
+├── config.py               # Settings loader (env → user_config.json → .env → defaults)
 ├── glass_effects.py        # Translucent window & drop-shadow helpers
 ├── watcher.py              # Context-aware screen watcher & 4-frame capture
 ├── detector.py             # QThread AI forensic analyzer (Mock + Gemini Vision)

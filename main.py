@@ -57,13 +57,26 @@ def main() -> int:
     watcher = ScreenWatcher(sensitivity=config.DEFAULT_SENSITIVITY)
     detector = DetectorWorker(mock_mode=config.MOCK_MODE)
 
+    def _on_frames_ready(frames: list[bytes]) -> None:
+        scan_id = detector.submit_frames(frames)
+        widget.mark_scan_submitted(scan_id)
+
+    def _on_inactive_context() -> None:
+        detector.invalidate()
+        widget.set_context_active(False)
+
+    def _on_pause_toggled(paused: bool) -> None:
+        watcher.set_paused(paused)
+        if paused:
+            detector.invalidate()
+
     # Wire context-aware watcher -> widget & detector
     watcher.context_active.connect(lambda: widget.set_context_active(True))
-    watcher.inactive_context.connect(lambda: widget.set_context_active(False))
+    watcher.inactive_context.connect(_on_inactive_context)
     watcher.watch_started.connect(widget.start_watch_sequence)
     watcher.watch_progress.connect(widget.set_watch_progress)
     watcher.scan_skipped.connect(widget.restore_after_skipped_scan)
-    watcher.frames_ready.connect(detector.submit_frames)
+    watcher.frames_ready.connect(_on_frames_ready)
     watcher.status_error.connect(
         lambda msg: widget.set_detection_state(DetectionState.IDLE, caption_text=msg)
     )
@@ -73,21 +86,28 @@ def main() -> int:
     detector.result_ready.connect(widget.apply_result)
 
     # Wire widget micro-interactions -> workers
-    widget.pause_toggled.connect(watcher.set_paused)
+    widget.pause_toggled.connect(_on_pause_toggled)
     widget.rescan_requested.connect(watcher.force_rescan)
     widget.mode_changed.connect(detector.set_mock_mode)
     widget.api_key_updated.connect(detector.set_api_key)
     widget.sensitivity_changed.connect(watcher.set_sensitivity)
 
-    def shutdown() -> None:
+    shutting_down = False
+
+    def shutdown(quit_app: bool = True) -> None:
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
         watcher.stop()
         detector.stop()
-        watcher.wait(2000)
-        detector.wait(2000)
-        app.quit()
+        watcher.wait(2500)
+        detector.wait(2500)
+        if quit_app:
+            app.quit()
 
-    widget.quit_requested.connect(shutdown)
-    app.aboutToQuit.connect(lambda: (watcher.stop(), detector.stop()))
+    widget.quit_requested.connect(lambda: shutdown(quit_app=True))
+    app.aboutToQuit.connect(lambda: shutdown(quit_app=False))
 
     widget.show()
     detector.start()
